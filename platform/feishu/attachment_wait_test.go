@@ -206,6 +206,38 @@ func TestAttachmentWaitMentionOldEventsDoNotCrossStageBoundary(t *testing.T) {
 	}
 }
 
+func TestAttachmentWaitMentionOldNewKeepsStageThroughEngine(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitMention, time.Minute)
+	agent := &watermarkRecordingAgent{sent: make(chan string, 8)}
+	engine := core.NewEngine("attachment-mention-watermark", agent, nil, "", core.LangEnglish)
+	engine.SetSkipGit(true)
+	engine.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
+	t.Cleanup(func() { _ = engine.Stop() })
+	h.p.handler = func(p core.Platform, msg *core.Message) {
+		h.received <- msg
+		engine.ReceiveMessage(p, msg)
+	}
+	h.engage("ou_a")
+	if id := awaitWatermarkAgentSend(t, agent.sent); id != awRootID {
+		t.Fatalf("root turn sent %q", id)
+	}
+	h.send("ou_a", "om_file", "file", awFileContent, false, true)
+	latest := h.now
+	h.now -= 4
+	h.send("ou_a", "om_old_new", "text", `{"text":"@_user_1 /new"}`, true, true)
+	if msg := h.expect(); msg.MessageID != "om_old_new" || msg.UserMessageTimeMs == 0 {
+		t.Fatalf("old /new lost its stale timestamp: %+v", msg)
+	}
+	h.now = latest
+	h.send("ou_a", "om_current", "text", `{"text":"@_user_1 summarize"}`, true, true)
+	if msg := h.expect(); msg.MessageID != "om_current" || len(msg.Files) != 1 {
+		t.Fatalf("old /new cleared the admitted stage: %+v", msg)
+	}
+	if id := awaitWatermarkAgentSend(t, agent.sent); id != "om_current" {
+		t.Fatalf("old /new reached agent or current turn was lost: %q", id)
+	}
+}
+
 func TestAttachmentWaitMentionUnmentionedTextDoesNotRelease(t *testing.T) {
 	h := newAttachmentWaitHarness(t, attachmentWaitMention, time.Minute)
 	h.engage("ou_a")

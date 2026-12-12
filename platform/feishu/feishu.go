@@ -241,6 +241,10 @@ type Platform struct {
 	attachmentStages       map[string]*attachmentStage
 	attachmentStageStopped bool
 	attachmentStageWG      sync.WaitGroup
+	// Serialize ingress admission with attachment stage mutations. Otherwise
+	// a newer attachment can enter the stage between an older instruction's
+	// admission check and take (or /new clear).
+	attachmentIngressMu sync.Mutex
 	// Preserve the highest creation time observed at the synchronous ingress
 	// boundary. Async attachment downloads may clear a time hint only when the
 	// delivery was not already older than an observed message.
@@ -2272,6 +2276,10 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if msg.Content == nil && msgType != "merge_forward" && msgType != "interactive" {
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
+	}
+	if p.attachmentWait != attachmentWaitOff {
+		p.attachmentIngressMu.Lock()
+		defer p.attachmentIngressMu.Unlock()
 	}
 	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
 
