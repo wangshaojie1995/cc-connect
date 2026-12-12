@@ -2282,13 +2282,13 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
-	if p.attachmentWaitNextEnabled() && p.mentionedCommand(msgType, content, mentions) == "/new" {
+	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && p.mentionedCommand(msgType, content, mentions) == "/new" {
 		p.clearStagedAttachments(sessionKey, userID)
 	}
 	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && userID != "" && canStageAttachment(msgType) && parentID == "" {
 		stageAttachmentOnly = true
 	}
-	if p.attachmentWaitNextEnabled() && !admittedBeforeDownload {
+	if !admittedBeforeDownload {
 		stageAttachmentOnly = false
 	}
 
@@ -2317,9 +2317,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
 		p.threadIsolation && isThreadSessionKey(sessionKey) {
 		switch cmd := p.mentionedCommand(msgType, content, mentions); {
-		case cmd == "/new":
+		case admittedBeforeDownload && cmd == "/new":
 			p.clearStagedAttachments(sessionKey, userID)
-		case cmd == "" && (msgType == "text" || msgType == "post"):
+		case admittedBeforeDownload && cmd == "" && (msgType == "text" || msgType == "post"):
 			staged = p.takeStagedAttachments(sessionKey, userID)
 		}
 	}

@@ -172,6 +172,40 @@ func TestAttachmentWaitMentionReleasesWithSameSenderMention(t *testing.T) {
 	}
 }
 
+func TestAttachmentWaitMentionOldEventsDoNotCrossStageBoundary(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitMention, time.Minute)
+	h.engage("ou_a")
+	h.send("ou_a", "om_file", "file", awFileContent, false, true)
+	latest := h.now
+	h.now -= 4
+	h.send("ou_a", "om_old_new", "text", `{"text":"@_user_1 /new"}`, true, true)
+	old := h.expect()
+	if old.MessageID != "om_old_new" || len(old.Files) != 0 || old.UserMessageTimeMs == 0 {
+		t.Fatalf("old /new consumed or cleared the staged attachment: %+v", old)
+	}
+	h.now = latest
+	h.send("ou_a", "om_current", "text", `{"text":"@_user_1 summarize"}`, true, true)
+	current := h.expect()
+	if current.MessageID != "om_current" || len(current.Files) != 1 {
+		t.Fatalf("old /new removed the admitted attachment: %+v", current)
+	}
+
+	h.send("ou_a", "om_newer", "text", `{"text":"@_user_1 newer"}`, true, true)
+	h.expect()
+	latest = h.now
+	h.now -= 4
+	h.send("ou_a", "om_old_file", "file", awFileContent, false, true)
+	old = h.expect()
+	if old.MessageID != "om_old_file" || old.UserMessageTimeMs == 0 || old.UserMessageTimeMs >= latest {
+		t.Fatalf("old file was staged or lost its ordering hint: %+v", old)
+	}
+	h.now = latest
+	h.send("ou_a", "om_last", "text", `{"text":"@_user_1 summarize"}`, true, true)
+	if last := h.expect(); last.MessageID != "om_last" || len(last.Files) != 0 {
+		t.Fatalf("old file crossed into the later instruction: %+v", last)
+	}
+}
+
 func TestAttachmentWaitMentionUnmentionedTextDoesNotRelease(t *testing.T) {
 	h := newAttachmentWaitHarness(t, attachmentWaitMention, time.Minute)
 	h.engage("ou_a")
