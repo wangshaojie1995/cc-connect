@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chenhg5/cc-connect/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -73,6 +74,70 @@ func TestAttachmentWaitNextOldTextDoesNotConsumeAdmittedAttachment(t *testing.T)
 	current := h.expect()
 	if current.MessageID != "om_new_text" || len(current.Files) != 1 || current.UserMessageTimeMs != 0 {
 		t.Fatalf("admitted attachment was not preserved for the new text: %+v", current)
+	}
+}
+
+func TestAttachmentWaitNextOldEventsCannotBypassEngineWatermark(t *testing.T) {
+	for _, oldType := range []string{"file", "text"} {
+		t.Run(oldType, func(t *testing.T) {
+			h := newAttachmentWaitHarness(t, attachmentWaitNext, time.Minute)
+			agent := &watermarkRecordingAgent{sent: make(chan string, 8)}
+			engine := core.NewEngine("attachment-next-watermark", agent, nil, "", core.LangEnglish)
+			engine.SetSkipGit(true)
+			engine.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
+			t.Cleanup(func() { _ = engine.Stop() })
+			h.p.handler = func(p core.Platform, msg *core.Message) {
+				h.received <- msg
+				engine.ReceiveMessage(p, msg)
+			}
+			h.engage("ou_a")
+			if id := awaitWatermarkAgentSend(t, agent.sent); id != awRootID {
+				t.Fatalf("root turn sent %q", id)
+			}
+			if oldType == "file" {
+				h.send("ou_a", "om_newer", "text", `{"text":"@_user_1 newer"}`, true, true)
+				h.expect()
+				if id := awaitWatermarkAgentSend(t, agent.sent); id != "om_newer" {
+					t.Fatalf("newer turn sent %q", id)
+				}
+				latest := h.now
+				h.now -= 4
+				h.send("ou_a", "om_old_file", "file", awFileContent, false, true)
+				old := h.expect()
+				if old.MessageID != "om_old_file" || old.UserMessageTimeMs == 0 {
+					t.Fatalf("old file lost its ordering hint: %+v", old)
+				}
+				h.now = latest
+				h.send("ou_a", "om_current", "text", `{"text":"@_user_1 summarize"}`, true, true)
+				current := h.expect()
+				if len(current.Files) != 0 {
+					t.Fatalf("old file rode current text: %+v", current)
+				}
+			} else {
+				h.send("ou_a", "om_file", "file", awFileContent, false, true)
+				latest := h.now
+				h.now -= 4
+				h.send("ou_a", "om_old_text", "text", `{"text":"old instruction"}`, false, true)
+				old := h.expect()
+				if old.MessageID != "om_old_text" || len(old.Files) != 0 || old.UserMessageTimeMs == 0 {
+					t.Fatalf("old text consumed admitted file: %+v", old)
+				}
+				h.now = latest
+				h.send("ou_a", "om_current", "text", `{"text":"summarize this"}`, false, true)
+				current := h.expect()
+				if len(current.Files) != 1 {
+					t.Fatalf("current text lost admitted file: %+v", current)
+				}
+			}
+			if id := awaitWatermarkAgentSend(t, agent.sent); id != "om_current" {
+				t.Fatalf("old event reached agent or current text was lost: %q", id)
+			}
+			select {
+			case id := <-agent.sent:
+				t.Fatalf("old event reached agent after current text: %q", id)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
 	}
 }
 
