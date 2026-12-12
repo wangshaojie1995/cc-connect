@@ -3,6 +3,7 @@ package dingtalk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,4 +365,276 @@ func newCardContractEndpoint(t *testing.T, shape, failurePhase string, status in
 	t.Cleanup(func() { core.HTTPClient = previous })
 	f.platform = &Platform{robotCode: "robot-fixture", httpClient: client, accessToken: "fixture-access-token", tokenExpiry: time.Now().Add(time.Hour), cardTemplateID: "fixture-template.schema", cardTemplateKey: "answer", cardThrottleMs: 0}
 	return f
+}
+
+// The driver advances the real timer installed by public Update, rather than
+// sleeping for a negative observation window or calling flush directly.
+func TestDingTalkCardQueuedUpdateControl(t *testing.T) {
+	for _, group := range []bool{false, true} {
+		t.Run(fmt.Sprintf("group_%t", group), func(t *testing.T) {
+			f := newCardContractEndpoint(t, "nested", "", 0)
+			f.platform.cardThrottleMs = int(time.Hour / time.Millisecond)
+			f.platform.cardFinalPreviewMessage = true
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			card, err := f.platform.CreateStreamingCard(ctx, cardContractContext(group, "webhook"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := card.(*aiCard)
+			g := newCardContractGate(t, f, ctx, false)
+			t.Cleanup(func() { retireCardContractTimer(c) })
+			if err := card.Update(ctx, "seed"); err != nil {
+				t.Fatal(err)
+			}
+			if err := card.Update(ctx, "queued"); err != nil {
+				t.Fatal(err)
+			}
+			advanceCardContractTimer(t, c)
+			for {
+				select {
+				case n := <-g.arrived:
+					if n == 2 {
+						goto flushed
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("uncanceled queued update never reached HTTP")
+				}
+			}
+		flushed:
+			if err := card.Finalize(ctx, "final"); err != nil {
+				t.Fatal(err)
+			}
+			requests := f.snapshot()
+			if len(requests) != 5 || card.Failed() {
+				t.Fatalf("uncanceled lifecycle lost a request: %d", len(requests))
+			}
+			checkCardContractStream(t, requests[2], "queued", false)
+			checkCardContractStream(t, requests[3], "final", true)
+			checkCardContractPreview(t, requests[4], group, "webhook", "final")
+		})
+	}
+}
+
+func TestDingTalkCardCancellationContract(t *testing.T) {
+	for _, group := range []bool{false, true} {
+		for _, phase := range []string{"queued_update", "inflight_update", "finalize_wait", "finalize_wait_shared_context", "finalize_wait_hard_failure", "finalize_request"} {
+			t.Run(fmt.Sprintf("group_%t/%s", group, phase), func(t *testing.T) {
+				failure, status := "", 0
+				if phase == "finalize_wait_hard_failure" {
+					failure, status = "update", 403
+				}
+				f := newCardContractEndpoint(t, "nested", failure, status)
+				f.platform.cardThrottleMs = int(time.Hour / time.Millisecond)
+				f.platform.cardFinalPreviewMessage = true
+				f.platform.httpClient.Timeout = 15 * time.Second
+				ctx, cancel := context.WithCancel(context.Background())
+				card, err := f.platform.CreateStreamingCard(context.Background(), cardContractContext(group, "webhook"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := card.(*aiCard)
+				g := newCardContractGate(t, f, ctx, phase != "queued_update")
+				var running []<-chan struct{}
+				start := func(call func() error) <-chan error {
+					result, finished := make(chan error, 1), make(chan struct{})
+					running = append(running, finished)
+					go func() { defer close(finished); result <- call() }()
+					return result
+				}
+				t.Cleanup(func() {
+					retireCardContractTimer(c)
+					cancel()
+					g.unblock()
+					for _, finished := range running {
+						select {
+						case <-finished:
+						case <-time.After(5 * time.Second):
+							t.Error("card call did not stop during cleanup")
+						}
+					}
+					c.mu.Lock()
+					select {
+					case <-c.done:
+					default:
+						close(c.done)
+					}
+					c.mu.Unlock()
+				})
+				waitResult := func(result <-chan error, requireCanceled bool) {
+					t.Helper()
+					select {
+					case err := <-result:
+						if requireCanceled && !errors.Is(err, context.Canceled) {
+							t.Fatalf("cancellation not returned: %v", err)
+						}
+						if !requireCanceled && err != nil && !errors.Is(err, context.Canceled) {
+							t.Fatal(err)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("canceled card call waited for the held response")
+					}
+				}
+				switch phase {
+				case "queued_update":
+					if err := card.Update(ctx, "seed"); err != nil {
+						t.Fatal(err)
+					}
+					if err := card.Update(ctx, "must disappear"); err != nil {
+						t.Fatal(err)
+					}
+					cancel()
+					advanceCardContractTimer(t, c)
+				case "finalize_request":
+					result := start(func() error { return card.Finalize(ctx, "final") })
+					waitCardContractBoundary(t, g.entered)
+					cancel()
+					waitResult(result, true)
+				default:
+					updateCtx := context.Context(context.Background())
+					if phase == "inflight_update" || phase == "finalize_wait_shared_context" {
+						updateCtx = ctx
+					}
+					update := start(func() error { return card.Update(updateCtx, "seed") })
+					waitCardContractBoundary(t, g.entered)
+					if err := card.Update(context.Background(), "must disappear"); err != nil {
+						t.Fatal(err)
+					}
+					if phase == "inflight_update" {
+						cancel()
+						waitResult(update, false)
+					} else {
+						observed := &cardContractObservedContext{Context: ctx, observed: make(chan struct{})}
+						result := start(func() error { return card.Finalize(observed, "final") })
+						// Done is queried only after Finalize has reached its wait
+						// boundary; cancellation cannot race its initial Err check.
+						waitCardContractBoundary(t, observed.observed)
+						cancel()
+						waitResult(result, true)
+						g.unblock()
+						waitResult(update, false)
+					}
+				}
+				select {
+				case <-c.done:
+				case action := <-g.late:
+					t.Fatalf("late request after cancellation: %s", action)
+				case <-time.After(5 * time.Second):
+					t.Fatal("canceled card retained pending work")
+				}
+				if !card.Failed() {
+					t.Fatal("canceled card did not expose terminal failure")
+				}
+				if err := card.Update(context.Background(), "late update"); err != nil {
+					t.Fatal(err)
+				}
+				if err := card.Finalize(context.Background(), "late final"); err != nil {
+					t.Fatal(err)
+				}
+				if g.lateCount.Load() != 0 || g.attempts.Load() != 1 || len(f.snapshot()) != 2 {
+					t.Fatalf("cancellation emitted a stream/preview/replay: attempts=%d late=%d wire=%d", g.attempts.Load(), g.lateCount.Load(), len(f.snapshot()))
+				}
+				c.mu.Lock()
+				pending := c.timer != nil || c.pendingContent != ""
+				c.mu.Unlock()
+				if pending {
+					t.Fatal("canceled card left a timer or queued content")
+				}
+			})
+		}
+	}
+}
+
+type cardContractObservedContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *cardContractObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+func waitCardContractBoundary(t *testing.T, boundary <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-boundary:
+	case <-time.After(5 * time.Second):
+		t.Fatal("card did not reach the controlled context/HTTP boundary")
+	}
+}
+func advanceCardContractTimer(t *testing.T, c *aiCard) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timer != nil {
+		c.timer.Reset(0)
+		return
+	}
+	select {
+	case <-c.done:
+		return
+	default:
+		t.Fatal("public Update did not install a pending timer")
+	}
+}
+func retireCardContractTimer(c *aiCard) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.pendingContent = ""
+	if c.state != "finished" {
+		c.state = "failed"
+	}
+}
+
+type cardContractGate struct {
+	entered, release             chan struct{}
+	arrived                      chan int32
+	late                         chan string
+	once                         sync.Once
+	attempts, streams, lateCount atomic.Int32
+}
+
+func (g *cardContractGate) unblock() { g.once.Do(func() { close(g.release) }) }
+func newCardContractGate(t *testing.T, f *cardContractEndpoint, monitor context.Context, holdFirst bool) *cardContractGate {
+	t.Helper()
+	g := &cardContractGate{entered: make(chan struct{}), release: make(chan struct{}), arrived: make(chan int32, 8), late: make(chan string, 8)}
+	transport := f.platform.httpClient.Transport
+	f.platform.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		g.attempts.Add(1)
+		if monitor.Err() != nil {
+			g.lateCount.Add(1)
+			select {
+			case g.late <- r.Method + " " + r.URL.Path:
+			default:
+			}
+			return nil, monitor.Err()
+		}
+		resp, err := transport.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		if r.URL.Path == "/v1.0/card/streaming" {
+			n := g.streams.Add(1)
+			g.arrived <- n
+			if n == 1 {
+				close(g.entered)
+				if holdFirst {
+					select {
+					case <-r.Context().Done():
+						_ = resp.Body.Close()
+						return nil, r.Context().Err()
+					case <-g.release:
+					}
+				}
+			}
+		}
+		return resp, nil
+	})
+	t.Cleanup(g.unblock)
+	return g
 }
