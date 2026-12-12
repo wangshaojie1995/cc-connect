@@ -35,6 +35,7 @@ type aiCard struct {
 	pendingCtx     context.Context
 	timer          *time.Timer
 	inFlight       bool
+	inFlightCancel context.CancelFunc
 	done           chan struct{} // closed when finalized or failed
 }
 
@@ -304,12 +305,16 @@ func (c *aiCard) flush(ctx context.Context) {
 	content := c.pendingContent
 	c.pendingContent, c.pendingCtx = "", nil
 	c.inFlight = true
+	requestCtx, cancel := context.WithCancel(ctx)
+	c.inFlightCancel = cancel
 	c.mu.Unlock()
 
-	err := c.doStream(ctx, content, false)
+	err := c.doStream(requestCtx, content, false)
+	cancel()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.inFlight = false
+	c.inFlightCancel = nil
 	if c.state == "finished" || c.state == "failed" {
 		return
 	}
@@ -343,6 +348,9 @@ func (c *aiCard) finishLocked(state string) {
 	}
 	c.state = state
 	c.clearPendingLocked()
+	if c.inFlightCancel != nil {
+		c.inFlightCancel()
+	}
 	if c.done != nil {
 		select {
 		case <-c.done:
@@ -360,6 +368,11 @@ func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) 
 	token, err := c.platform.getAccessToken()
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
+	}
+	// Token acquisition can outlive the card. Terminal transitions cancel the
+	// entire reserved operation, including work that has not reached HTTP yet.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	payload := map[string]any{
@@ -472,14 +485,18 @@ func (c *aiCard) Finalize(ctx context.Context, content string) error {
 	}
 	c.clearPendingLocked()
 	c.inFlight = true
+	requestCtx, cancel := context.WithCancel(ctx)
+	c.inFlightCancel = cancel
 	c.mu.Unlock()
 
-	err := c.doStream(ctx, content, true)
+	err := c.doStream(requestCtx, content, true)
 	if err == nil {
 		err = ctx.Err()
 	}
+	cancel()
 	c.mu.Lock()
 	c.inFlight = false
+	c.inFlightCancel = nil
 	if c.state == "finished" || c.state == "failed" {
 		state := c.state
 		c.mu.Unlock()
