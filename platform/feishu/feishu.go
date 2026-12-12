@@ -2356,7 +2356,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
+	dispatchTimeMs := createTimeMs
+	if len(staged) > 0 && admittedBeforeDownload {
+		// A later text may finish while these attachments download. The
+		// instruction was ordered at ingress, so its time is no longer a
+		// valid stale check after this asynchronous work.
+		dispatchTimeMs = 0
+	}
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
