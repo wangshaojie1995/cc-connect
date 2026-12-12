@@ -3,6 +3,7 @@ package dingtalk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -180,10 +182,13 @@ func (f *dingLongEndpoint) snapshot() []dingLongRequest {
 	return append([]dingLongRequest(nil), f.requests...)
 }
 func (f *dingLongEndpoint) send(op string, rc replyContext, body string) error {
+	return f.sendContext(context.Background(), op, rc, body)
+}
+func (f *dingLongEndpoint) sendContext(ctx context.Context, op string, rc replyContext, body string) error {
 	if op == "reply" {
-		return f.platform.Reply(context.Background(), rc, body)
+		return f.platform.Reply(ctx, rc, body)
 	}
-	return f.platform.Send(context.Background(), rc, body)
+	return f.platform.Send(ctx, rc, body)
 }
 
 func checkDingLongRequest(t *testing.T, req dingLongRequest, route dingLongRoute, want string) {
@@ -294,4 +299,122 @@ func newDingLongEndpoint(t *testing.T, responseMode string) *dingLongEndpoint {
 	t.Cleanup(func() { core.HTTPClient = previous })
 	f.platform = &Platform{robotCode: "robot-fixture", httpClient: client, accessToken: "fixture-access-token", tokenExpiry: time.Now().Add(time.Hour)}
 	return f
+}
+
+// Hold an actual loopback response so cancellation occurs after the full
+// request is recorded. Count transport attempts as well as wire requests:
+// a canceled fallback may otherwise be invisible at the HTTP server.
+func TestLongDingTalkCancellationContract(t *testing.T) {
+	type journey struct {
+		op      string
+		route   dingLongRoute
+		mention bool
+	}
+	var journeys []journey
+	for _, op := range []string{"reply", "send"} {
+		for _, route := range dingLongRoutes() {
+			journeys = append(journeys, journey{op, route, false})
+			if op == "send" && route.name == "fresh_group" {
+				journeys = append(journeys, journey{op, route, true})
+			}
+		}
+	}
+	for _, j := range journeys {
+		for _, phase := range []string{"before", "during", "complete"} {
+			name := j.op + "/" + j.route.name + "/" + phase
+			if j.mention {
+				name += "/mention"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newDingLongEndpoint(t, "")
+				f.platform.atGroups = j.mention
+				ctx, cancel := context.WithCancel(context.Background())
+				entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				unblock := func() { once.Do(func() { close(release) }) }
+				var attempts atomic.Int32
+				transport := f.platform.httpClient.Transport
+				f.platform.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if attempts.Add(1) > 1 {
+						return nil, errors.New("fixture: unexpected retry after cancellation")
+					}
+					if err := r.Context().Err(); err != nil {
+						return nil, err
+					}
+					resp, err := transport.RoundTrip(r)
+					if err != nil {
+						return nil, err
+					}
+					close(entered)
+					select {
+					case <-r.Context().Done():
+						_ = resp.Body.Close()
+						return nil, r.Context().Err()
+					case <-release:
+						return resp, nil
+					}
+				})
+				result := make(chan error, 1)
+				t.Cleanup(func() {
+					cancel()
+					unblock()
+					select {
+					case <-finished:
+					case <-time.After(3 * time.Second):
+						t.Error("send did not stop during cleanup")
+					}
+				})
+				if phase == "before" {
+					cancel()
+				}
+				fixture := dingLongFixtures()[1]
+				go func() { defer close(finished); result <- f.sendContext(ctx, j.op, j.route.rc, fixture.body) }()
+				if phase != "before" {
+					select {
+					case <-entered:
+					case <-time.After(3 * time.Second):
+						t.Fatal("request did not reach the controlled response boundary")
+					}
+					if phase == "during" {
+						cancel()
+					} else {
+						unblock()
+					}
+				}
+				var err error
+				select {
+				case err = <-result:
+				case <-time.After(3 * time.Second):
+					t.Fatal("canceled delivery did not return")
+				}
+				if attempts.Load() > 1 {
+					t.Fatalf("cancellation retried: %d transport attempts", attempts.Load())
+				}
+				if phase == "complete" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation not propagated: %v", err)
+				}
+				requests := f.snapshot()
+				if phase == "before" {
+					if len(requests) != 0 {
+						t.Fatal("pre-canceled delivery reached the wire")
+					}
+					return
+				}
+				if attempts.Load() != 1 || len(requests) != 1 {
+					t.Fatalf("expected one already-started request: attempts=%d wire=%d", attempts.Load(), len(requests))
+				}
+				if j.mention {
+					if requests[0].path != "/session" || requests[0].payload.Type != "text" || requests[0].payload.Text.Content != "@staff-fixture "+fixture.body {
+						t.Fatal("mention cancellation changed the original payload")
+					}
+				} else {
+					checkDingLongRequest(t, requests[0], j.route, fixture.markdown)
+				}
+			})
+		}
+	}
 }
