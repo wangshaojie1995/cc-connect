@@ -42,13 +42,37 @@ func TestAttachmentWaitNextOldTimeFreshIDKeepsOrderingHint(t *testing.T) {
 	newer := h.expect()
 	h.now -= 4 // Simulate a fresh-ID replay whose creation time predates om_newer.
 	h.send("ou_a", "om_old_file", "file", awFileContent, false, true)
+	oldFile := h.expect()
+	if oldFile.MessageID != "om_old_file" || len(oldFile.Files) != 1 ||
+		oldFile.UserMessageTimeMs == 0 || oldFile.UserMessageTimeMs >= newer.UserMessageTimeMs {
+		t.Fatalf("old attachment was staged or lost its ordering hint: %+v", oldFile)
+	}
 	h.send("ou_a", "om_old_instruction", "text", `{"text":"@_user_1 summarize"}`, true, true)
 	replayed := h.expect()
-	if replayed.MessageID != "om_old_instruction" || len(replayed.Files) != 1 {
-		t.Fatalf("old instruction was not assembled: id=%s files=%d", replayed.MessageID, len(replayed.Files))
+	if replayed.MessageID != "om_old_instruction" || len(replayed.Files) != 0 {
+		t.Fatalf("old instruction borrowed the old attachment: id=%s files=%d", replayed.MessageID, len(replayed.Files))
 	}
 	if replayed.UserMessageTimeMs == 0 || replayed.UserMessageTimeMs >= newer.UserMessageTimeMs {
 		t.Fatalf("old instruction bypassed ordering: replay=%d newer=%d", replayed.UserMessageTimeMs, newer.UserMessageTimeMs)
+	}
+}
+
+func TestAttachmentWaitNextOldTextDoesNotConsumeAdmittedAttachment(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitNext, time.Minute)
+	h.engage("ou_a")
+	h.send("ou_a", "om_file", "file", awFileContent, false, true)
+	latest := h.now
+	h.now -= 4
+	h.send("ou_a", "om_old_text", "text", `{"text":"old instruction"}`, false, true)
+	old := h.expect()
+	if old.MessageID != "om_old_text" || len(old.Files) != 0 || old.UserMessageTimeMs == 0 {
+		t.Fatalf("old text consumed an admitted attachment: %+v", old)
+	}
+	h.now = latest
+	h.send("ou_a", "om_new_text", "text", `{"text":"summarize this"}`, false, true)
+	current := h.expect()
+	if current.MessageID != "om_new_text" || len(current.Files) != 1 || current.UserMessageTimeMs != 0 {
+		t.Fatalf("admitted attachment was not preserved for the new text: %+v", current)
 	}
 }
 

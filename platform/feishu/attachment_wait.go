@@ -248,6 +248,14 @@ func (p *Platform) takeStagedAttachments(sessionKey, userID string) []stagedAtta
 	return stage.items
 }
 
+func (p *Platform) hasStagedAttachments(sessionKey, userID string) bool {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	stage := p.attachmentStages[key]
+	return stage != nil && len(stage.items) > 0
+}
+
 func (p *Platform) clearStagedAttachments(sessionKey, userID string) {
 	if items := p.takeStagedAttachments(sessionKey, userID); len(items) > 0 {
 		slog.Info(p.tag()+": staged attachments cleared by /new", "session_key", sessionKey, "count", len(items))

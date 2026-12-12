@@ -2160,16 +2160,17 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			"chat_id", chatID, "message_id", messageID)
 		return nil
 	}
-	// Take a staged batch before the group history and @bot filters. A plain
-	// follow-up in an active topic is addressed to the bot only when this same
-	// sender already staged attachments. Authorization is checked before take,
-	// so an unauthorized event cannot consume another user's batch.
+	// A plain follow-up in an active topic is addressed to the bot only when
+	// this same sender already staged attachments. Do not take them until the
+	// follow-up has passed the ingress ordering check: an old replay must not
+	// consume a valid staged batch.
 	var staged []stagedAttachment
 	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
+	stagedCandidate := false
 	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
 		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
-		staged = p.takeStagedAttachments(sessionKey, userID)
-		if len(staged) > 0 {
+		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
+		if stagedCandidate {
 			triggered = true
 		}
 	}
@@ -2205,7 +2206,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			// Feishu @all sends {"text":"@_all"} with 0 mentions.
 			case atEveryone:
 				slog.Debug(p.tag()+": responding to @all message", "chat_id", chatID)
-			case len(staged) > 0:
+			case stagedCandidate:
 				slog.Debug(p.tag()+": releasing staged attachments with same sender's text", "session_key", sessionKey)
 			// Once a thread has been engaged via @bot, allow follow-up
 			// attachment-only messages (image/file/audio) in the same thread
@@ -2284,8 +2285,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if p.attachmentWaitNextEnabled() && p.mentionedCommand(msgType, content, mentions) == "/new" {
 		p.clearStagedAttachments(sessionKey, userID)
 	}
-	if p.attachmentWaitNextEnabled() && userID != "" && canStageAttachment(msgType) && parentID == "" {
+	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && userID != "" && canStageAttachment(msgType) && parentID == "" {
 		stageAttachmentOnly = true
+	}
+	if p.attachmentWaitNextEnabled() && !admittedBeforeDownload {
+		stageAttachmentOnly = false
 	}
 
 	if stageAttachmentOnly {
@@ -2301,8 +2305,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		})
 		return nil
 	}
-	if len(staged) == 0 && nextContent {
+	if nextContent && admittedBeforeDownload {
 		staged = p.takeStagedAttachments(sessionKey, userID)
+		if stagedCandidate && len(staged) == 0 && chatType == "group" &&
+			!botMentioned && !atEveryone && !soloChat && !groupReplyAllForChat {
+			// The stage expired after the group filter observed it. The
+			// unmentioned text is no longer an addressed instruction.
+			return nil
+		}
 	}
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
 		p.threadIsolation && isThreadSessionKey(sessionKey) {
