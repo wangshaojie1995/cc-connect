@@ -1809,19 +1809,13 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 				t.Fatalf("newPlatform() error = %v", err)
 			}
 			ip := p.(*interactivePlatform)
-			// Seed the name caches so onMessage never calls the real Feishu
-			// API. Without this each case waits on a chat/user lookup that
-			// fails against the live endpoint, which takes 1.4-2s from
-			// GitHub's runners and raced the 2s delivery wait below.
+			// Keep asynchronous name resolution inside the test boundary.
+			// The transport below rejects any unexpected Feishu HTTP call.
 			ip.chatNameCache.Store(tt.chatID, "Test group")
 			ip.userNameCache.Store("ou_test", "Tester")
 
 			messageID := "om_test_" + tt.name
 			openID := "ou_test"
-			// Accepted messages resolve names before reaching the handler. Keep
-			// that unrelated SDK work inside the test boundary.
-			ip.userNameCache.Store(openID, "Test user")
-			ip.chatNameCache.Store(tt.chatID, "Test chat")
 			var httpCalls atomic.Int32
 			ip.client = lark.NewClient("cli_xxx", "secret", lark.WithHttpClient(&http.Client{
 				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -1857,6 +1851,15 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("onMessage() error = %v", err)
 			}
+			// allow_chat rejects before admitInboundCreateTime and before the
+			// dispatch goroutine starts. Each case has a fresh Platform, so its
+			// inbound order map is a synchronous dispatch-boundary witness.
+			ip.inboundOrderMu.Lock()
+			admitted := len(ip.inboundOrder) != 0
+			ip.inboundOrderMu.Unlock()
+			if admitted != tt.wantPass {
+				t.Fatalf("inbound admitted = %t, want %t for allow_chat", admitted, tt.wantPass)
+			}
 
 			if tt.wantPass {
 				// The handler signals completion of asynchronous dispatch.
@@ -1866,8 +1869,8 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 					t.Fatal("expected message to pass allow_chat filter, but it was blocked")
 				}
 			} else {
-				// The allow_chat rejection is synchronous in onMessage, before
-				// it can start the dispatch goroutine.
+				// Also check that no handler call was already made. The
+				// admission witness above rules out a later async dispatch.
 				select {
 				case <-msgCh:
 					t.Fatal("expected message to be blocked by allow_chat, but it was delivered")
